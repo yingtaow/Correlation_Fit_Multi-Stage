@@ -1,6 +1,6 @@
 # Two-Stage IDT Fitting Tool
 
-A Python-based tool for fitting ignition delay time (IDT) data using a two-stage correlation model. This tool implements genetic algorithm and least squares optimization methods to extract kinetic parameters from experimental ignition delay data.
+A Python-based tool for fitting ignition delay time (IDT) data using a two-stage correlation model. This tool implements genetic algorithm and least squares optimization methods to extract correlation parameters from experimental/simulated ignition delay data.
 
 ## Features
 
