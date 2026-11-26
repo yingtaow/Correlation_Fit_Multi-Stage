@@ -103,9 +103,9 @@ See [CHANGELOG.md](CHANGELOG.md) for detailed version history and updates.
 
 If you use this code in your research, please cite our paper:
 
-> Yingtao Wu, Zhonghao Zhao, Yuxin Fang, Pengzhi Wang, Song Cheng, Chenglong Tang, Zuohua Huang, Henry Curran.  
-> "A Multi-Stage Inverse Integral Method for Deriving Ignition Delay Correlation from Transient Autoignition Experimental Measurements."  
-> (submitted)
+> Zhonghao Zhao, Yingtao Wu, Yuxin Fang, Song Cheng, Wuchuan Sun, Hexin Liu, Qiufan Tang, Chenglong Tang, Zuohua Huang. An inverse integral method for correcting transient thermal effects in ignition delay measurements: a case of ethanol autoignition in rapid compression machines. Fuel 429 (2027) 140721.
+
+> Yingtao Wu, Zhonghao Zhao, Yuxin Fang, Pengzhi Wang, Song Cheng, Chenglong Tang, Zuohua Huang, Henry Curran. "A Multi-Stage Inverse Integral Method for Deriving Ignition Delay Correlation from Transient Autoignition Experimental Measurements." Combustion and Flame 294 (2026) 115346
 
 ## License
 

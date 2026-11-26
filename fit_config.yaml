@@ -7,7 +7,7 @@ two_stage: true
 
 # File and directory paths
 paths:
-  data_file: "..\\IDT_calculation\\Results\\sweep_IDT_NC7H16.csv"
+  data_file: "sweep_IDT_NC7H16.csv"
   result_dir: "result_NC7H16_trise"
   
 # Column names in the data file
