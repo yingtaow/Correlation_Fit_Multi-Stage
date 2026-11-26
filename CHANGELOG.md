@@ -1,6 +1,6 @@
 # Changelog
 
-## V10 (2026-11-26)
+## V11 (2026-11-26)
 
 - Renamed the tool to **Correlation_Fit_Multi-Stage**; configuration file is now `fit_config.yaml` (replaces `fit_config_V8.yaml`), with relative paths resolved against the config file location so the script runs from any working directory.
 - Added a **single-stage / two-stage mode switch** (`two_stage`): single-stage mode fits the 5-parameter pure Arrhenius correlation and constructs the remaining cross-term parameters as degenerate values, for fuels without an independently measurable first-stage IDT.
