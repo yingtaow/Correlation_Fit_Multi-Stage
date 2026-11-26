@@ -1,6 +1,7 @@
 import numpy as np
 import os
 import traceback
+import pandas as pd
 
 from model import TwoStageIDTModel
 from optimization import OptimizationTools
@@ -12,7 +13,10 @@ class IDTFitter:
     Main class that coordinates the fitting process using the model, 
     optimization tools, and data processor.
     """
-    def __init__(self, config_path='fit_config_V8.yaml'):
+    def __init__(self, config_path='fit_config.yaml'):
+        # Resolve relative config paths against the script directory so the script runs from any working directory
+        if not os.path.isabs(config_path):
+            config_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), config_path)
         # Initialize data processor
         self.data_processor = DataProcessor(config_path)
         self.config = self.data_processor.config
@@ -22,27 +26,38 @@ class IDTFitter:
         self.bounds = self.config['bounds']
         self.params = self.config['params']
         self.fix_params = self.config['Fix_params']
+        # Fitting mode switch: True = two-stage (17 params), False = single-stage (5 params)
+        self.two_stage = self.config.get('two_stage', True)
         
         # Initialize optimization method variables
         self.optimization_method_1st = ""
         self.optimization_method_total = ""
+        # Alternative result: keep the LS result when its Log-R2 loses in the dual-method flow (GA selected); None means no alternative
+        self.alt_popt_1st = None
+        self.alt_popt_total = None
+        self.alt_log_r2_1st = None
+        self.alt_log_r2_total = None
+        # Whether the regularization info corresponds to the current final result: True only when the total-stage LS result is selected
+        self.reg_info_selected = False
+        # First-stage temperature-rise prefit state (reset per fuel)
+        self.temperature_prefit_report = None
+        self.trise_bound_records = []
         
         # Initialize fitting parameters from configuration
+        # IDT_1st_TempHi optional: falls back to the temperature of the minimum IDT_1st when missing (see process_fuel)
+        # IDT_single_TempLo optional: used only in single-stage mode; keeps all data points when missing
+        temp_hi = self.config['fitting'].get('IDT_1st_TempHi', None)
+        temp_lo = self.config['fitting'].get('IDT_single_TempLo', None)
         self.fitting = {
             'min_data_points': int(self.config['fitting']['min_data_points']),
+            # Pass the fitting-mode flag for the plotter to use
+            'two_stage': self.two_stage,
             'first_stage_threshold': float(self.config['fitting']['first_stage_threshold']),
             # Add parameter variation range from configuration
             'param_variation_range': float(self.config['fitting']['param_variation_range']),
-            # Add IDT_1st_TempHi from configuration if present
-            'IDT_1st_TempHi': float(self.config['fitting']['IDT_1st_TempHi']),
-            'optimization': {
-                'ftol': 1e-9,
-                'gtol': 1e-9,
-                'max_nfev': 10000
-            },
-            'epsilon': 1e-10,
-            'zero_replacement': 1e-9,
-            'min_idt_value': 1e-10
+            'IDT_1st_TempHi': float(temp_hi) if temp_hi is not None else None,
+            'IDT_single_TempLo': float(temp_lo) if temp_lo is not None else None,
+            'epsilon': 1e-10
         }
         
         # load genetic algorithm configuration
@@ -74,7 +89,7 @@ class IDTFitter:
         self.result_dir = self.config['paths']['result_dir']
         
         # Initialize plotter
-        # Using Plotter class, no longer passing duplicate plotting parameters
+        # Use the Plotter class; no longer pass duplicated plotting parameters
         self.plotter = IDTPlotter(result_dir=self.result_dir)
         
         # Initialize model instance with initial guesses from configuration
@@ -85,6 +100,18 @@ class IDTFitter:
     def process_fuel(self, fuel):
         """Process a single fuel"""
         print(f"\nProcessing fuel: {fuel}")
+        # Reset alternative results independently per fuel to prevent cross-fuel leakage
+        self.alt_popt_1st = None
+        self.alt_popt_total = None
+        self.alt_log_r2_1st = None
+        self.alt_log_r2_total = None
+        # Reset the regularization self-calibration state to prevent cross-fuel leakage
+        self.optimization_tools.last_reg_info = None
+        self.reg_info_selected = False
+        # Reset the temperature-rise prefit state to prevent cross-fuel leakage
+        self.temperature_prefit_report = None
+        self.trise_bound_records = []
+        self.optimization_tools.set_temperature_data(None)
         
         # Check if result file exists for this fuel
         result_file_path = os.path.join(self.result_dir, f"fit_results_{fuel}.txt")
@@ -143,37 +170,52 @@ class IDTFitter:
             # Prepare original fitting data from fuel_df
             xdata, idt_1st_data, idt_total_data = self.data_processor.prepare_fitting_data(fuel_df)
             
-            # select first stage ignition delay time data for 1st stage fitting
-            # only use data points where IDT_1st/ms is less than IDT_total/ms * threshold
-            threshold = self.fitting['first_stage_threshold']
-            # Use NumPy logical AND operator to combine two conditions
-            # idt_1st_data = np.where(
-            #     (idt_1st_data > 2 * threshold) & (idt_1st_data < (idt_total_data - 0.5 * threshold)), 
-            #     idt_1st_data, 0.0
-            # )
-            idt_1st_data = np.where( (idt_1st_data > 2 * threshold), idt_1st_data, 0.0)
-             # select first stage ignition delay time within the threshold range for fitting
-            mask_1st = idt_1st_data > 0.0
+            # Single-stage mode: use IDT_total data as IDT_1st data for the 5-parameter fit, ignoring IDT_1st in the csv
+            if not self.two_stage:
+                print("Single stage mode: using IDT_total data as IDT_1st for 5-parameter fitting")
+                idt_1st_data = idt_total_data
+            
+            # select fitting data: two-stage mode filters IDT_1st magnitude with first_stage_threshold;
+            # single-stage mode applies no magnitude filter, excluding only NaN data points
+            if self.two_stage:
+                threshold = self.fitting['first_stage_threshold']
+                # When IDT_1st is nearly equal to IDT_total there is no independent first-stage ignition,
+                # so the point actually records the total IDT and must not enter the 1st-stage fit
+                is_distinct_1st = np.abs(idt_1st_data - idt_total_data) >= (threshold / 4.0)
+                idt_1st_data = np.where(
+                    (idt_1st_data > 2 * threshold) & is_distinct_1st, idt_1st_data, 0.0)
+                mask_1st = idt_1st_data > 0.0
+            else:
+                mask_1st = np.isfinite(idt_1st_data) & (idt_1st_data > 0)
             
             # Use IDT_1st_TempHi from config file instead of calculating min_idt_temp
             if np.any(mask_1st):
                 # Get the temperatures where mask_1st is True
-                temperatures = xdata[1][mask_1st]  # xdata[1] contains temperatures
+                temperatures = xdata[1][mask_1st]  #  xdata[1] contains temperatures
                 idt_1st_values = idt_1st_data[mask_1st]
                 
                 # Get IDT_1st_TempHi from configuration
                 idt_1st_temp_hi = self.fitting.get('IDT_1st_TempHi', None)
                 
                 # If IDT_1st_TempHi is not set in config, fall back to original method
-                if idt_1st_temp_hi is None:
+                if idt_1st_temp_hi is None and self.two_stage:
                     print("Warning: IDT_1st_TempHi not found in config, falling back to minimum IDT_1st method")
                     # Find the index of the minimum IDT_1st value
                     min_idt_index = np.argmin(idt_1st_values)
                     # Get the temperature corresponding to the minimum IDT_1st value
                     idt_1st_temp_hi = temperatures[min_idt_index]
                 
-                # Create a new mask to select only data points with temperature below IDT_1st_TempHi
-                temperature_mask = temperatures < idt_1st_temp_hi
+                if self.two_stage:
+                    # Two-stage mode: apply a high-temperature cutoff, keeping low-T data with T < IDT_1st_TempHi (NTC region)
+                    temperature_mask = temperatures < idt_1st_temp_hi
+                else:
+                    # Single-stage mode: apply a low-temperature cutoff, keeping high-T data with T > IDT_single_TempLo
+                    idt_single_temp_lo = self.fitting.get('IDT_single_TempLo', None)
+                    if idt_single_temp_lo is None:
+                        print("Warning: IDT_single_TempLo not found in config, keeping all data points")
+                        temperature_mask = np.ones_like(temperatures, dtype=bool)
+                    else:
+                        temperature_mask = temperatures > idt_single_temp_lo
                 
                 # Apply the temperature mask to get the final fitting data
                 xdata_1st = (xdata[0][mask_1st][temperature_mask],  # Pressure
@@ -190,9 +232,12 @@ class IDTFitter:
             initial_guess_1st = initial_guess_total[0:5]
             bounds_1st = (self.bounds['lower'][0:5], self.bounds['upper'][0:5])         
                        
-            # Check if idt_1st_data_fit is empty
-            if len(idt_1st_data_fit) < self.fitting['min_data_points']:
-                print(f"Warning: No enough data points for {fuel} after filtering IDT_1st/ms, skipping fitting")
+            # Data-point count check: two-stage requires >= min_data_points; single-stage does not use
+            # min_data_points and only requires at least 1 point (empty data would raise an error)
+            min_required_points = max(1, self.fitting['min_data_points']) if self.two_stage else 1
+            if len(idt_1st_data_fit) < min_required_points:
+                data_label = "IDT_1st/ms" if self.two_stage else "IDT_total/ms"
+                print(f"Warning: No enough data points for {fuel} after filtering {data_label}, skipping fitting")
                 popt_1st = np.array(initial_guess_1st)
                 r2_1st = 0.0
                 log_r2_1st = 0.0
@@ -211,12 +256,8 @@ class IDTFitter:
                     
                     # Convert bounds to tuple format for GA
                     ga_bounds_1st = [(float(bounds_1st[0][i]), float(bounds_1st[1][i])) for i in range(len(initial_guess_1st))]
-                    # Define objective function in logarithmic space
+                    # Define the objective function in logarithmic space
                     obj_func_log = lambda log_params: self.optimization_tools.objective_function_1st_log_space(log_params, xdata_1st, idt_1st_data_fit)
-                    
-                    ftol = float(self.fitting['optimization']['ftol'])
-                    gtol = float(self.fitting['optimization']['gtol'])
-                    max_nfev = int(self.fitting['optimization']['max_nfev'])
                     
                     # Store optimization method information
                     self.optimization_method_1st = ""
@@ -232,7 +273,7 @@ class IDTFitter:
                     )
                     print(f"GA result for first stage: {ga_result}")
                     
-                    # Calculate Logarithmic space R2 for GA result
+                    # Compute the Logarithmic space R2 of the GA result
                     y_fit_ga_1st = self.optimization_tools.fit_function_1st(xdata_1st, *ga_result)
                     log_r2_ga_1st = self.optimization_tools.calculate_log_r2(
                         idt_1st_data_fit, y_fit_ga_1st, self.fitting['epsilon']
@@ -245,7 +286,7 @@ class IDTFitter:
                         xdata_1st, idt_1st_data_fit, ga_result, bounds_1st, stage='first', fixed_mask=fixed_mask_1st
                     )
                     
-                    # Calculate Logarithmic space R2 for LS result
+                    # Compute the Logarithmic space R2 of the LS result
                     y_fit_ls_1st = self.optimization_tools.fit_function_1st(xdata_1st, *ls_result)
                     log_r2_ls_1st = self.optimization_tools.calculate_log_r2(
                         idt_1st_data_fit, y_fit_ls_1st, self.fitting['epsilon']
@@ -262,7 +303,11 @@ class IDTFitter:
                     else:
                         popt_1st = ga_result
                         self.optimization_method_1st = "Genetic Algorithm in logarithmic space"
+                        # LS lost: keep it as an alternative result, output it and add a second curve in the plots
+                        self.alt_popt_1st = np.array(ls_result)
+                        self.alt_log_r2_1st = log_r2_ls_1st
                         print(f"Selected GA result with higher R2: {log_r2_ga_1st}")
+                        print(f"Alternative Least Squares result (Log R2 = {log_r2_ls_1st}) kept for comparison")
                     
                 # Legacy behavior - single method
                 elif self.genetic_algorithm['use_ga_for_1st_stage']:
@@ -324,22 +369,64 @@ class IDTFitter:
                 upper_rest = self.bounds['upper'][5:]
                 bounds_total = (lower_1st + lower_rest, upper_1st + upper_rest)
 
+            # ---- First-stage temperature-rise prefit (1st_Trise_fit) ----
+            # Temperature-rise labels only supply initial values and local bounds for the total fit;
+            # they do not enter the total IDT objective. Skipped in single-stage mode.
+            if self.two_stage and self.config.get('1st_Trise_fit', {}).get('enabled', False):
+                temperature_data = self.data_processor.prepare_temperature_data(fuel_df)
+                self.optimization_tools.set_temperature_data(temperature_data)
+                if temperature_data is not None:
+                    coverage = self.optimization_tools.analyze_temperature_coverage(temperature_data)
+                    initial_guess_total, self.temperature_prefit_report = (
+                        self.optimization_tools.prefit_temperature_parameters(
+                            initial_guess_total, bounds_total, fixed_mask_total,
+                            coverage['released_parameters']))
+                    initial_guess_total = list(initial_guess_total)
+                    report = self.temperature_prefit_report
+                    if report['status'] == 'completed':
+                        bounds_total, self.trise_bound_records = self.optimization_tools.trise_local_bounds(
+                            initial_guess_total, bounds_total, coverage['released_parameters'])
+                    print(f"Temperature-rise prefit: N={report['N_temperature']}, RMSE "
+                          f"{report['initial_temperature_RMSE_K']:.4f} -> {report['temperature_RMSE_K']:.4f} K")
+
             # Fit total ignition delay time
             print(f"Fitting total ignition delay time...")
             
+            # The total stage drops points with IDT_total <= 0 (same as the 1st stage, keeping only nonzero data)
+            # Deviation saving still uses the full data so the output row count matches the original CSV
+            xdata_full = xdata
+            idt_total_data_full = idt_total_data
+            mask_total = idt_total_data > 0.0
+            xdata = tuple(arr[mask_total] for arr in xdata)
+            idt_total_data = idt_total_data[mask_total]
+
+            # Single-stage mode: skip the total-stage fit and assign the 5-parameter result to both the low-T (A1..E1) and high-T (Ah..Eh) parameters,
+            # setting k=w=u=s=C0=0 and xf=1 to fully eliminate the influence of these 7 cross-term parameters.
+            # Then t_hi = t1, (1 - t1/t_hi) = 0, hence calculate_idt = t1 + t_cf*0 = t1,
+            # so the existing result-saving and plotting code can be reused (it requires 17-dimensional parameters).
+            if not self.two_stage:
+                print("Single stage mode: skip total stage fitting, reuse 1st stage results")
+                popt_total = np.array(
+                    list(popt_1st) + list(popt_1st) +
+                    [initial_guess_total[10], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+                )
+                self.optimization_method_total = "Skipped (single stage mode)"
+                # When an alternative result exists: build 17 parameters from the alt 5 parameters with the same rule, for reuse by plotting/saving
+                if self.alt_popt_1st is not None:
+                    self.alt_popt_total = np.array(
+                        list(self.alt_popt_1st) + list(self.alt_popt_1st) +
+                        [initial_guess_total[10], 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+                    )
+                    self.alt_log_r2_total = self.alt_log_r2_1st
             # Check if we should use both methods
-            if self.genetic_algorithm['use_both_methods_for_total_stage']:
+            elif self.genetic_algorithm['use_both_methods_for_total_stage']:
                 print("Using both Genetic Algorithm and Least Squares for total stage optimization...")
                 print("Optimization order: GA then LS")
                 
                 # Convert bounds to tuple format for GA
                 ga_bounds_total = [(float(bounds_total[0][i]), float(bounds_total[1][i])) for i in range(len(initial_guess_total))]
-                # Define objective function in logarithmic space
+                # Define the objective function in logarithmic space
                 obj_func_log = lambda log_params: self.optimization_tools.objective_function_total_log_space(log_params, xdata, idt_total_data)
-                
-                ftol = float(self.fitting['optimization']['ftol'])
-                gtol = float(self.fitting['optimization']['gtol'])
-                max_nfev = int(self.fitting['optimization']['max_nfev'])
                 
                 # Store optimization method information
                 self.optimization_method_total = ""
@@ -355,7 +442,7 @@ class IDTFitter:
                 )
                 print(f"GA result for total stage: {ga_result}")
                 
-                # Calculate Logarithmic space R2 for GA result
+                # Compute the Logarithmic space R2 of the GA result
                 y_fit_ga_total = self.optimization_tools.fit_function_total(xdata, *ga_result)
                 log_r2_ga_total = self.optimization_tools.calculate_log_r2(
                     idt_total_data, y_fit_ga_total, self.fitting['epsilon']
@@ -368,7 +455,7 @@ class IDTFitter:
                     xdata, idt_total_data, ga_result, bounds_total, stage='total', fixed_mask=fixed_mask_total
                 )
                 
-                # Calculate Logarithmic space R2 for LS result
+                # Compute the Logarithmic space R2 of the LS result
                 y_fit_ls_total = self.optimization_tools.fit_function_total(xdata, *ls_result)
                 log_r2_ls_total = self.optimization_tools.calculate_log_r2(
                     idt_total_data, y_fit_ls_total, self.fitting['epsilon']
@@ -385,7 +472,11 @@ class IDTFitter:
                 else:
                     popt_total = ga_result
                     self.optimization_method_total = "Genetic Algorithm in logarithmic space"
+                    # LS lost: keep it as an alternative result, output it and add a second curve in the plots
+                    self.alt_popt_total = np.array(ls_result)
+                    self.alt_log_r2_total = log_r2_ls_total
                     print(f"Selected GA result with higher R2: {log_r2_ga_total}")
+                    print(f"Alternative Least Squares result (Log R2 = {log_r2_ls_total}) kept for comparison")
                 
             # Legacy behavior - single method
             elif self.genetic_algorithm['use_ga_for_total_stage']:
@@ -413,6 +504,11 @@ class IDTFitter:
                 popt_total, fitness = self.optimization_tools.least_squares_optimization_log(
                     xdata, idt_total_data, initial_guess_total, bounds_total, stage='total', fixed_mask=fixed_mask_total
                 )
+            
+            # Regularization info comes from the total-stage LS; it matches the final parameters only when that LS result is selected
+            # (when GA wins, last_reg_info describes the losing LS solution and must not be written to the result file)
+            self.reg_info_selected = self.optimization_method_total.startswith("Least Squares")
+            
             # Calculate R2 values for total stage
             y_fit_total = self.optimization_tools.fit_function_total(xdata, *popt_total)
             
@@ -446,12 +542,13 @@ class IDTFitter:
                 fuel_df=fuel_df,
                 popt_total=popt_total,
                 fit_function_total=self.optimization_tools.fit_function_total,
-                xdata=xdata,
-                idt_total_data=idt_total_data
+                xdata=xdata_full,
+                idt_total_data=idt_total_data_full
             )
             
             # Create and save plots with optimized model parameters
             optimized_model = TwoStageIDTModel(popt_total)
+            alt_model = TwoStageIDTModel(self.alt_popt_total) if self.alt_popt_total is not None else None
             self.plotter.create_and_save_plots(
                     fuel=fuel,
                     fuel_df=fuel_df,
@@ -462,9 +559,28 @@ class IDTFitter:
                     genetic_algorithm_config=self.genetic_algorithm,
                     fitting_config=self.fitting,
                     data_columns=self.data_processor.columns,
-                    model=optimized_model
+                    model=optimized_model,
+                    alt_popt_1st=self.alt_popt_1st,
+                    alt_popt_total=self.alt_popt_total,
+                    alt_model=alt_model
                 )
             
+            # Temperature-rise prefit/final-fit comparison CSV (physical rise, no C0 smoothing)
+            prefit = self.temperature_prefit_report
+            if prefit and prefit.get('status') == 'completed':
+                td = self.optimization_tools.temperature_data
+                prefit_model = TwoStageIDTModel(np.asarray(initial_guess_total))
+                pd.DataFrame({
+                    'Pressure/bar': td['xdata'][0], 'Temperature/K': td['xdata'][1],
+                    'phi': td['xdata'][2], 'f_molar': td['xdata'][3],
+                    'DeltaTcf_data/K': td['target'],
+                    'DeltaTcf_prefit/K': prefit_model.calculate_delta_Tcf(*td['xdata']),
+                    'DeltaTcf_final/K': optimized_model.calculate_delta_Tcf(*td['xdata']),
+                }).to_csv(os.path.join(self.result_dir, f'temperature_prefit_{fuel}.csv'), index=False)
+                # Temperature-rise fit plots (same style as the 1st/total IDT plots)
+                self.plotter.create_and_save_temperature_plots(
+                    fuel=fuel, td=td, prefit_model=prefit_model, final_model=optimized_model)
+
             print(f"Processing completed for fuel: {fuel}")
             
         except Exception as e:
@@ -482,6 +598,11 @@ class IDTFitter:
             xdata: Input data (p, T, phi, fuel_molar_fraction)
             idt_total_data: Experimental IDT total data
         """
+        # Keep only points with IDT_total > 0 (consistent with the fitting/plotting basis; zero values would give meaningless relative deviations)
+        mask = idt_total_data > 0.0
+        xdata = tuple(np.asarray(arr)[mask] for arr in xdata)
+        idt_total_data = np.asarray(idt_total_data)[mask]
+
         # Calculate fitted IDT values
         idt_total_fit = fit_function_total(xdata, *popt_total)
         
@@ -493,8 +614,21 @@ class IDTFitter:
         epsilon = self.fitting['epsilon']
         relative_deviations = (absolute_deviations / (idt_total_data + epsilon)) * 100
         
-        # Create a copy of the original DataFrame
-        result_df = fuel_df.copy()
+        # Create a copy of the original DataFrame (also dropping zero-value rows to keep the row order consistent)
+        result_df = fuel_df[mask].copy()
+        
+        # Drop empty columns caused by extra trailing commas in the source CSV (pandas auto-names them Unnamed: N)
+        result_df = result_df.drop(columns=[c for c in result_df.columns if str(c).startswith('Unnamed')])
+        
+        # Add IDT_1st / IDT_total columns computed with the optimized correlation (placed before the deviation columns)
+        optimized_model = TwoStageIDTModel(popt_total)
+        result_df['IDT_1st_fit/ms'] = optimized_model.calculate_idt_1st(*xdata)
+        result_df['IDT_total_fit/ms'] = idt_total_fit
+        # Physical temperature rise after the final fit (no C0 smoothing), consistent with the prefit basis
+        result_df['DeltaTcf_fit/K'] = optimized_model.calculate_delta_Tcf(*xdata)
+        temp_data = self.optimization_tools.temperature_data
+        result_df['temperature_used_in_prefit'] = (
+            np.asarray(temp_data['mask'])[mask] if temp_data is not None else False)
         
         # Add absolute and relative deviation columns
         result_df['Absolute_Deviation'] = absolute_deviations
@@ -527,6 +661,9 @@ class IDTFitter:
         
         # Check each parameter
         for i, param_value in enumerate(popt_total):
+            # In single-stage mode, indices 10-16 (Teq/k/w/u/s/C0/xf) are constructed values rather than fitted results; skip the bound check
+            if not self.two_stage and i >= 10:
+                continue
             param_name = param_names[i]
             lower_bound = float(self.bounds['lower'][i])
             upper_bound = float(self.bounds['upper'][i])
@@ -550,23 +687,67 @@ class IDTFitter:
             f.write(f"First stage optimization method: {self.optimization_method_1st}\n")
             f.write(f"Total stage optimization method: {self.optimization_method_total}\n\n")
             
+            # xf regularization self-calibration info (present only in two-stage mode when the regularization path was triggered and the LS result was selected)
+            reg_info = self.optimization_tools.last_reg_info
+            if reg_info is not None and self.reg_info_selected:
+                f.write("xf regularization (soft anchoring, IRLS-decoupled):\n")
+                f.write("  source = total-stage Least Squares result (selected)\n")
+                f.write(f"  target = {reg_info['target']}\n")
+                f.write(f"  tolerance (delta = (upper-lower)/2) = {reg_info['delta']}\n")
+                f.write(f"  final weight (lambda) = {reg_info['lam_final']:.6g}\n")
+                f.write(f"  xf baseline (lambda=0) = {reg_info['xf_baseline']:.6f}\n")
+                f.write(f"  xf fitted value = {reg_info['xf_value']:.6f}\n")
+                f.write(f"  xf deviation = {reg_info['deviation']:.6f}\n")
+                f.write(f"  Log-R2 baseline = {reg_info['log_r2_baseline']}\n")
+                f.write(f"  Log-R2 with regularization = {reg_info['log_r2_final']}\n")
+                f.write(f"  Log-R2 drop = {reg_info['r2_drop']:.3e} "
+                        f"(budget = {reg_info['r2_budget']:.3e})\n")
+                f.write(f"  IRLS iterations = {reg_info['irls_iters']}\n\n")
+            
             f.write("First stage fitting parameters:\n")
             f.write(f"A1 = {popt_1st[0]}\n")
             f.write(f"b1 = {popt_1st[1]}\n")
             f.write(f"c1 = {popt_1st[2]}\n")
             f.write(f"n1 = {popt_1st[3]}\n")
             f.write(f"E1 = {popt_1st[4]}\n")
-            if idt_1st_data_count < self.fitting['min_data_points']:
+            # Only two-stage mode uses min_data_points to judge whether the data is sufficient
+            if self.two_stage and idt_1st_data_count < self.fitting['min_data_points']:
                 f.write("Note: Insufficient data points for first stage fitting, using default parameters\n")
             f.write(f"Original space R2 = {r2_1st}\n")
             f.write(f"Logarithmic space R2 = {log_r2_1st}\n\n")
             
+            prefit = getattr(self, 'temperature_prefit_report', None)
+            if prefit and prefit.get('status') in ('completed', 'all_fixed'):
+                f.write("1st-stage temperature-rise prefit: equal-weight least squares in K (physical rise, no C0 smoothing).\n")
+                f.write(f"Temperature labels = {prefit['N_temperature']}\n")
+                f.write(f"Temperature prefit RMSE = {prefit['initial_temperature_RMSE_K']:.9g} -> {prefit['temperature_RMSE_K']:.9g} K\n")
+                for name, value in prefit['parameters'].items():
+                    f.write(f"Prefit {name} = {value}\n")
+                if prefit['released_parameters']:
+                    f.write(f"Released to original bounds (insufficient coverage): {prefit['released_parameters']}\n")
+                f.write("\n")
+
             f.write("Total ignition delay time fitting parameters:\n")
             for i, name in enumerate(param_names):
                 f.write(f"{name} = {popt_total[i]}\n")            
             
             f.write(f"Original space R2 = {r2_total}\n")
             f.write(f"Logarithmic space R2 = {log_r2_total}\n")
+
+            # Alternative result: when the LS Log-R2 loses (GA selected), the LS result is saved as well for comparison
+            if self.alt_popt_1st is not None or self.alt_popt_total is not None:
+                f.write("\nAlternative result (Least Squares, lower Log-R2, kept for comparison):\n")
+                if self.alt_popt_1st is not None:
+                    f.write("Alternative first stage fitting parameters:\n")
+                    for name, value in zip(param_names[:5], self.alt_popt_1st):
+                        f.write(f"{name} = {value}\n")
+                    f.write(f"Alternative Logarithmic space R2 = {self.alt_log_r2_1st}\n")
+                if self.alt_popt_total is not None:
+                    f.write("Alternative total ignition delay time fitting parameters:\n")
+                    for name, value in zip(param_names, self.alt_popt_total):
+                        f.write(f"{name} = {value}\n")
+                    f.write(f"Alternative total Logarithmic space R2 = {self.alt_log_r2_total}\n")
+
             # Write warnings if any
             if warnings:
                 f.write("\nWARNINGS:\n")

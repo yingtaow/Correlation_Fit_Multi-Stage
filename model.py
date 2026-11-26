@@ -1,5 +1,4 @@
 import numpy as np
-import pandas as pd
 
 class TwoStageIDTModel:
     """Two-stage Ignition Delay Time Model
@@ -25,19 +24,22 @@ class TwoStageIDTModel:
         temp_hi = np.nan_to_num(temp_hi, nan=1e40, posinf=1e40, neginf=1e-30)
         return np.clip(temp_hi, 1e-30, 1e40)
     
+    def calculate_delta_Tcf(self, p, T, phi, f_molar, smooth=False):
+        """First-stage cold-flame temperature rise (K), physical temperature rise by default (no C0 smoothing).
+        smooth=False: physical temperature rise (C0=0 limit, i.e. max(delta,0)), used for temperature-rise pre-fit and audit;
+        smooth=True:  smoothed version with C0, used only for constructing the IDT cross-term.
+        """
+        # Use local variables to avoid mutating instance state (self.k is a model parameter and must not be polluted by clip)
+        k = np.clip(self.k, -10, 10)
+        product = p ** k * phi ** self.u * f_molar ** self.s
+        D_Tcf = np.clip(self.w * (T - self.Teq * product), -1e5, 1e5)
+        if not smooth:
+            return np.maximum(D_Tcf, 0.0)
+        return 0.5 * (D_Tcf + np.sqrt(np.maximum(D_Tcf ** 2 + self.C0, 1e-10)))
+
     def calculate_idt_cf(self, p, T, phi, f_molar):
-        """Calculate cross-term IDT"""                    
-        # Calculate p ** k * phi ** u * f_molar ** s 
-        self.k = np.clip(self.k, -10, 10)
-        p_term = p ** self.k
-        phi_term = phi ** self.u
-        f_term = f_molar ** self.s
-        product = p_term * phi_term * f_term
-        
-        D_Tcf = self.w * (T - self.Teq * product)
-        D_Tcf = np.clip(D_Tcf, -1e5, 1e5)  # Add range clipping
-        sqrt_term = np.sqrt(np.maximum(D_Tcf ** 2 + self.C0, 1e-10))  # Ensure parameter is positive
-        Tcf = T + 0.5 * (D_Tcf + sqrt_term)
+        """Calculate cross-term IDT"""
+        Tcf = T + self.calculate_delta_Tcf(p, T, phi, f_molar, smooth=True)
         pcf = Tcf / T * p
         Ti = self.xf * (Tcf - T) + T
         temp_cf = self.Ah * phi ** self.bh * f_molar** self.ch * pcf ** self.nh * np.exp(self.Eh / Ti)
@@ -46,16 +48,7 @@ class TwoStageIDTModel:
     
     def calculate_pcf(self, p, T, phi, f_molar):
         """Calculate cool-flame pressure"""
-        self.k = np.clip(self.k, -10, 10)
-        p_term = p ** self.k
-        phi_term = phi ** self.u
-        f_term = f_molar ** self.s
-        product = p_term * phi_term * f_term
-        
-        D_Tcf = self.w * (T - self.Teq * product)
-        D_Tcf = np.clip(D_Tcf, -1e5, 1e5)  # Add range clipping
-        sqrt_term = np.sqrt(np.maximum(D_Tcf ** 2 + self.C0, 1e-10))  # Ensure parameter is positive
-        Tcf = T + 0.5 * (D_Tcf + sqrt_term)
+        Tcf = T + self.calculate_delta_Tcf(p, T, phi, f_molar)
         pcf = Tcf / T * p
         return pcf
 

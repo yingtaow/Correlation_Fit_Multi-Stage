@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 import os
 import yaml
@@ -13,6 +14,13 @@ class DataProcessor:
         
         # Load configuration
         self.config = self._load_config()
+        
+        # Resolve relative paths against the config file's directory so files are located correctly from any working directory
+        config_dir = os.path.dirname(os.path.abspath(self.config_path))
+        for path_key in ('data_file', 'result_dir'):
+            if path_key in self.config['paths'] and not os.path.isabs(self.config['paths'][path_key]):
+                self.config['paths'][path_key] = os.path.normpath(
+                    os.path.join(config_dir, self.config['paths'][path_key]))
         
         # Extract idt data file path, results file path, and data columns 
         self.data_file = self.config['paths']['data_file']
@@ -43,6 +51,16 @@ class DataProcessor:
                             config['genetic_algorithm'][field] = val.lower() == 'true'
                         else:
                             config['genetic_algorithm'][field] = bool(val)
+            
+            # Parse top-level two_stage boolean field
+            if 'two_stage' in config:
+                val = config['two_stage']
+                if isinstance(val, str):
+                    config['two_stage'] = val.lower() == 'true'
+                else:
+                    config['two_stage'] = bool(val)
+            else:
+                config['two_stage'] = True
             
             return config
         except Exception as e:
@@ -80,3 +98,26 @@ class DataProcessor:
         idt_total_data = fuel_df[self.columns['idt_total']].values
         
         return xdata, idt_1st_data, idt_total_data
+
+    def prepare_temperature_data(self, fuel_df):
+        """Extract first-stage temperature-rise labels for the pre-fit; all IDT data rows are kept (mask marks their origin).
+
+        Returns None with a warning when the column is missing or valid positive temperature-rise points are insufficient; total fitting proceeds as usual.
+        """
+        opt = self.config.get('1st_Trise_fit', {})
+        if not opt.get('enabled', False):
+            return None
+        col = self.columns.get('temperature_rise', 'DeltaTcf/K')
+        if col not in fuel_df:
+            print(f"Warning: temperature-rise column {col} not found, skipping temperature-rise pre-fit.")
+            return None
+        target = pd.to_numeric(fuel_df[col], errors='coerce').to_numpy(dtype=float)
+        valid = np.isfinite(target) & (target > 0)
+        min_points = int(self.config['fitting']['min_data_points'])
+        if np.count_nonzero(valid) < min_points:
+            print(f"Warning: only {np.count_nonzero(valid)} valid positive temperature-rise points"
+                  f" (fewer than min_data_points={min_points}), skipping temperature-rise pre-fit.")
+            return None
+        xdata, _, _ = self.prepare_fitting_data(fuel_df)
+        return {'xdata': tuple(v[valid] for v in xdata), 'target': target[valid],
+                'mask': valid, 'source_column': col}

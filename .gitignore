@@ -37,6 +37,8 @@ ENV/
 
 # Results and output directories
 result_*/
+Temp/
+tools/
 *_pre.csv
 fit_results_*.txt
 fit_plot_*.png
